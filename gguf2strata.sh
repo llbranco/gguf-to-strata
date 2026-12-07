@@ -29,6 +29,15 @@ MODEL_PATH=""
 OUT_DIR=""
 SKIP_DEPS=0
 
+HF_DOWNLOAD=0
+HF_REPO=""
+HF_REVISION="main"
+HF_DEST="./downloads"
+
+CONCAT=0
+CONCAT_FIRST=""
+CONCAT_OUT=""
+
 GGUF_VERSION=""
 GGUF_ARCH=""
 GGUF_NAME=""
@@ -54,7 +63,7 @@ warn() { echo "${C_YELLOW}[gguf2strata] WARN:${C_NC} $*" >&2; }
 err()  { echo "${C_RED}[gguf2strata] ERROR:${C_NC} $*" >&2; }
 
 # ─────────────────────────────────────────────────────────────
-# Naming helper
+# Naming helpers
 # ─────────────────────────────────────────────────────────────
 gguf2strata_filename() {
     local src="$1"
@@ -102,7 +111,7 @@ install_system_deps() {
     fi
 
     local need=0
-    for t in python3 pip3 git cmake ninja; do
+    for t in python3 pip3 git cmake ninja curl numfmt; do
         command -v "$t" >/dev/null 2>&1 || need=1
     done
     if [[ "$need" -eq 0 ]] \
@@ -119,7 +128,7 @@ install_system_deps() {
         arch)
             log "Installing packages via pacman..."
             sudo pacman -Sy --needed --noconfirm \
-                python python-pip git cmake ninja base-devel \
+                python python-pip git cmake ninja base-devel curl coreutils \
                 python-virtualenv python-numpy python-jinja python-regex \
                 python-yaml python-tqdm python-requests python-pillow python-psutil
             ;;
@@ -128,6 +137,7 @@ install_system_deps() {
             sudo apt-get update
             sudo apt-get install -y \
                 python3 python3-pip python3-venv git cmake ninja-build build-essential \
+                curl coreutils \
                 python3-numpy python3-jinja2 python3-regex python3-yaml \
                 python3-tqdm python3-requests python3-pil python3-psutil
             ;;
@@ -135,12 +145,13 @@ install_system_deps() {
             log "Installing packages via dnf..."
             sudo dnf install -y \
                 python3 python3-pip python3-virtualenv git cmake ninja-build \
-                gcc gcc-c++ make python3-numpy python3-jinja2 python3-regex \
+                gcc gcc-c++ make curl coreutils \
+                python3-numpy python3-jinja2 python3-regex \
                 python3-pyyaml python3-tqdm python3-requests python3-pillow python3-psutil
             ;;
         *)
             warn "Unknown distro. Install manually:"
-            warn "  Tools:  python3, pip, git, cmake, ninja, C++ compiler"
+            warn "  Tools:  python3, pip, git, cmake, ninja, curl, coreutils, C++ compiler"
             warn "  Python: numpy, jinja2, regex, pyyaml, tqdm, requests, pillow, psutil"
             ;;
     esac
@@ -197,7 +208,7 @@ ensure_env() {
 }
 
 # ─────────────────────────────────────────────────────────────
-# GGUF metadata reader (pure struct)
+# GGUF metadata reader (pure struct, strict Qwen4 detection)
 # ─────────────────────────────────────────────────────────────
 read_gguf_metadata() {
     local gguf="$1"
@@ -259,7 +270,9 @@ def read_all(path):
         arch = str(meta.get("general.architecture", ""))
         name = str(meta.get("general.name", ""))
 
-        is_qwen4 = "qwen4" in arch.lower() or arch in ("q4_35b", "qwen4exp")
+        # Only true Qwen4 architectures are supported by qwen4_split_gguf.py.
+        # qwen35, qwen3, llama, mixtral, etc. must NOT be flagged here.
+        is_qwen4 = arch in ("qwen4exp", "q4_35b")
         has_mtp  = any(t.startswith("blk.40.") or "mtp" in t.lower()
                        or "nextn" in t.lower() for t in tensors)
         has_ple  = any("ple" in t.lower() or "engram" in t.lower()
@@ -269,7 +282,7 @@ def read_all(path):
         print(f"METADATA_ARCH={arch}")
         print(f"METADATA_NAME={name}")
         print(f"METADATA_TENSOR_COUNT={len(tensors)}")
-        print(f"METADATA_SUGGEST_QWEN4={int(is_qwen4 or has_mtp)}")
+        print(f"METADATA_SUGGEST_QWEN4={int(is_qwen4)}")
         print(f"METADATA_SUGGEST_PLE={int(has_ple)}")
         print(f"METADATA_SUGGEST_MTP={int(has_mtp)}")
 
@@ -300,7 +313,7 @@ model_type = c.get("model_type", "")
 archs = c.get("architectures", [])
 arch = model_type or (archs[0] if archs else "")
 name = c.get("_name_or_path", "")
-is_qwen4 = "qwen4" in arch.lower()
+is_qwen4 = arch in ("qwen4exp", "q4_35b")
 has_mtp  = "mtp" in str(c).lower()
 
 print(f"METADATA_ARCH={arch}")
@@ -436,6 +449,192 @@ convert_hf_to_gguf() {
 }
 
 # ─────────────────────────────────────────────────────────────
+# Hugging Face download
+# ─────────────────────────────────────────────────────────────
+download_from_hf() {
+    local repo="$1"
+    local revision="${2:-main}"
+    local dest_dir="${3:-.}"
+
+    if [[ -z "$repo" ]]; then
+        err "Repository is required (format: user/model)."
+        return 1
+    fi
+
+    mkdir -p "$dest_dir"
+
+    log "Fetching file list from $repo (revision: $revision)..."
+    local api_url="https://huggingface.co/api/models/${repo}/tree/${revision}?recursive=1&expand=0"
+    local json=""
+    if ! json=$(curl -sL "$api_url"); then
+        err "Failed to reach Hugging Face API."
+        return 1
+    fi
+
+    local file_list=""
+    file_list=$(printf '%s' "$json" | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+for entry in data:
+    if entry.get("type") == "file":
+        size = entry.get("size", 0)
+        path = entry.get("path", "")
+        if path:
+            print(f"{size}\t{path}")
+')
+    if [[ -z "$file_list" ]]; then
+        err "No files found or could not parse API response."
+        return 1
+    fi
+
+    echo ""
+    echo "${C_BOLD}Available files in ${repo}:${C_NC}"
+    echo ""
+
+    local i=0
+    local paths=()
+    local sizes=()
+    while IFS=$'\t' read -r size path; do
+        i=$((i+1))
+        paths+=("$path")
+        sizes+=("$size")
+        local human_size
+        human_size=$(numfmt --to=iec --suffix=B "$size" 2>/dev/null || echo "${size}B")
+        printf "  [%2d] %-60s %10s\n" "$i" "$path" "$human_size"
+    done <<< "$file_list"
+
+    echo ""
+    echo "  [A] Download ALL files"
+    echo "  [B] Back"
+    echo ""
+
+    local choice=""
+    read -r -p "Select file number(s) (space-separated), 'A' for all, or 'B': " choice || return
+
+    local selected_indices=()
+    if [[ "${choice,,}" == "a" ]]; then
+        for ((j=1; j<=i; j++)); do selected_indices+=("$j"); done
+    elif [[ "${choice,,}" == "b" ]]; then
+        return 1
+    else
+        read -r -a selected_indices <<< "$choice"
+    fi
+
+    if [[ ${#selected_indices[@]} -eq 0 ]]; then
+        warn "No files selected."
+        return 1
+    fi
+
+    local failed=0
+    for idx in "${selected_indices[@]}"; do
+        if ! [[ "$idx" =~ ^[0-9]+$ ]] || [[ "$idx" -lt 1 || "$idx" -gt "$i" ]]; then
+            warn "Skipping invalid selection: $idx"
+            continue
+        fi
+        local file_path="${paths[$((idx-1))]}"
+        local file_size="${sizes[$((idx-1))]}"
+        local file_url="https://huggingface.co/${repo}/resolve/${revision}/${file_path}"
+        local out_file="${dest_dir}/${file_path}"
+
+        mkdir -p "$(dirname "$out_file")"
+
+        if [[ -f "$out_file" ]]; then
+            local existing_size
+            existing_size=$(stat -c%s "$out_file" 2>/dev/null || echo 0)
+            if [[ "$existing_size" -eq "$file_size" ]]; then
+                log "Skipping existing file: $file_path"
+                continue
+            else
+                warn "File exists but size differs; re-downloading: $file_path"
+            fi
+        fi
+
+        log "Downloading $file_path ($(numfmt --to=iec --suffix=B "$file_size" 2>/dev/null || echo "${file_size}B"))..."
+        if ! curl -L --fail --progress-bar -o "$out_file" "$file_url"; then
+            err "Download failed: $file_path"
+            failed=$((failed+1))
+        fi
+    done
+
+    if [[ "$failed" -gt 0 ]]; then
+        err "$failed file(s) failed to download."
+    else
+        log "Download complete. Files saved in: $dest_dir"
+    fi
+}
+
+# ─────────────────────────────────────────────────────────────
+# Concatenate multi-part GGUF files
+# ─────────────────────────────────────────────────────────────
+concat_multipart() {
+    local first_part="$1"
+    local out_file="$2"
+
+    if [[ -z "$first_part" || ! -f "$first_part" ]]; then
+        err "First part not found: $first_part"
+        return 1
+    fi
+
+    local dir
+    dir="$(dirname "$first_part")"
+    local base
+    base="$(basename "$first_part")"
+
+    local glob_pattern=""
+    local default_out=""
+    if [[ "$base" =~ ^(.+)-00001-of-[0-9]{5}\.gguf$ ]]; then
+        glob_pattern="${BASH_REMATCH[1]}"-*-of-*.gguf
+        default_out="${dir}/${BASH_REMATCH[1]}.gguf"
+    elif [[ "$base" =~ ^(.+)\.gguf\.part1of([0-9]+)$ ]]; then
+        glob_pattern="${BASH_REMATCH[1]}.gguf.part"*of"${BASH_REMATCH[2]}"
+        default_out="${dir}/${BASH_REMATCH[1]}.gguf"
+    elif [[ "$base" =~ ^(.+)\.gguf-split-a$ ]]; then
+        glob_pattern="${BASH_REMATCH[1]}.gguf-split-*"
+        default_out="${dir}/${BASH_REMATCH[1]}.gguf"
+    else
+        err "Could not detect multi-part pattern from: $base"
+        return 1
+    fi
+
+    # shellcheck disable=SC2086
+    local parts=($dir/$glob_pattern)
+    if [[ ${#parts[@]} -lt 2 ]]; then
+        err "Expected at least 2 parts, found ${#parts[@]} matching: $glob_pattern"
+        return 1
+    fi
+
+    log "Found ${#parts[@]} parts:"
+    for p in "${parts[@]}"; do
+        echo "  - $(basename "$p")"
+    done
+
+    if [[ -z "$out_file" ]]; then
+        out_file="$default_out"
+    fi
+
+    if [[ -f "$out_file" ]]; then
+        warn "Output file already exists: $out_file"
+        if ! prompt_yn "Overwrite?" n; then
+            log "Aborted."
+            return 1
+        fi
+    fi
+
+    log "Concatenating ${#parts[@]} parts into $out_file ..."
+    if cat "${parts[@]}" > "$out_file"; then
+        local total_size
+        total_size=$(stat -c%s "$out_file" 2>/dev/null || echo "?")
+        log "Success: $out_file ($(numfmt --to=iec --suffix=B "$total_size" 2>/dev/null || echo "${total_size}B"))"
+    else
+        err "Concatenation failed."
+        return 1
+    fi
+}
+
+# ─────────────────────────────────────────────────────────────
 # Pipeline steps
 # ─────────────────────────────────────────────────────────────
 run_iq_pack() {
@@ -533,9 +732,24 @@ run_full_pipeline() {
 
     local pack_input="$gguf_input"
     if [[ "$QWEN4" -eq 1 ]]; then
-        local trunk="$WORKDIR/trunk40.gguf"
-        run_qwen4_split "$gguf_input" "$trunk"
-        pack_input="$trunk"
+        local effective_arch="$GGUF_ARCH"
+        if [[ -z "$effective_arch" && -f "$gguf_input" ]]; then
+            local raw
+            raw=$(read_gguf_metadata "$gguf_input")
+            parse_gguf_metadata "$raw"
+            effective_arch="$GGUF_ARCH"
+        fi
+        case "$effective_arch" in
+            qwen4exp|q4_35b)
+                local trunk="$WORKDIR/trunk40.gguf"
+                run_qwen4_split "$gguf_input" "$trunk"
+                pack_input="$trunk"
+                ;;
+            *)
+                warn "Qwen4 split was enabled, but detected architecture is '${effective_arch:-unknown}' — not qwen4exp/q4_35b."
+                warn "Skipping Qwen4 split; continuing with the remaining selected options."
+                ;;
+        esac
     fi
 
     local pack_dir="$OUT_DIR/pack"
@@ -623,6 +837,8 @@ wizard_main() {
         echo "  ${C_GREEN}[3]${C_NC} Just split a Qwen4 GGUF"
         echo "  ${C_GREEN}[4]${C_NC} Generate a profile from a trace"
         echo "  ${C_GREEN}[5]${C_NC} Advanced / individual steps"
+        echo "  ${C_GREEN}[6]${C_NC} Download a model from Hugging Face"
+        echo "  ${C_GREEN}[7]${C_NC} Concatenate multi-part GGUF files"
         echo "  ${C_GREEN}[0]${C_NC} Exit"
         echo "${C_BOLD}══════════════════════════════════════════════════════════${C_NC}"
         local choice=""
@@ -633,10 +849,85 @@ wizard_main() {
             3) wizard_qwen4_only ;;
             4) wizard_profile_only ;;
             5) wizard_advanced ;;
+            6) wizard_hf_download ;;
+            7) wizard_concat_multipart ;;
             0|q|Q) return 0 ;;
             *) echo "Invalid choice."; sleep 1 ;;
         esac
     done
+}
+
+# ─────────────────────────────────────────────────────────────
+# Wizard: Hugging Face download
+# ─────────────────────────────────────────────────────────────
+wizard_hf_download() {
+    local repo="" revision="main" dest=""
+
+    clear || true
+    echo ""
+    echo "${C_BOLD}═══ Download from Hugging Face ═══${C_NC}"
+    echo ""
+    echo "Enter the repository in the form 'user/model'."
+    echo "Example: cloudyu/Mixtral_13Bx2_MOE_22B"
+    echo ""
+
+    wiz_read repo "Repository" || return
+    if [[ -z "$repo" ]]; then
+        err "Repository is required."
+        pause_enter
+        return
+    fi
+
+    wiz_read revision "Revision (branch/tag/commit)" "main" || return
+    wiz_read dest "Destination directory" "./downloads" || return
+
+    download_from_hf "$repo" "$revision" "$dest"
+
+    pause_enter
+}
+
+# ─────────────────────────────────────────────────────────────
+# Wizard: concatenate multi-part
+# ─────────────────────────────────────────────────────────────
+wizard_concat_multipart() {
+    local first_part="" out_file="" default_out=""
+
+    clear || true
+    echo ""
+    echo "${C_BOLD}═══ Concatenate multi-part GGUF ═══${C_NC}"
+    echo ""
+    echo "Point to the FIRST part of the split model."
+    echo "Supported naming patterns:"
+    echo "  - model-Q4_K_M-00001-of-00003.gguf"
+    echo "  - model.Q4_K_M.gguf.part1of2"
+    echo "  - model.Q4_K_M.gguf-split-a"
+    echo ""
+
+    wiz_read first_part "First part path" || return
+    if [[ ! -f "$first_part" ]]; then
+        err "File not found: $first_part"
+        pause_enter
+        return
+    fi
+
+    if [[ "$first_part" =~ ^(.+)-00001-of-[0-9]{5}\.gguf$ ]]; then
+        default_out="$(dirname "$first_part")/${BASH_REMATCH[1]}.gguf"
+    elif [[ "$first_part" =~ ^(.+)\.gguf\.part1of[0-9]+$ ]]; then
+        default_out="$(dirname "$first_part")/${BASH_REMATCH[1]}.gguf"
+    elif [[ "$first_part" =~ ^(.+)\.gguf-split-a$ ]]; then
+        default_out="$(dirname "$first_part")/${BASH_REMATCH[1]}.gguf"
+    else
+        default_out="${first_part%.gguf}.merged.gguf"
+    fi
+
+    wiz_read out_file "Output GGUF path" "$default_out" || return
+
+    if prompt_yn "Concatenate parts into '$out_file'?" y; then
+        concat_multipart "$first_part" "$out_file"
+    else
+        log "Cancelled."
+    fi
+    pause_enter
 }
 
 # ─────────────────────────────────────────────────────────────
@@ -757,7 +1048,18 @@ wizard_full_pipeline() {
     echo "  Output:   $OUT_DIR"
     echo "  BF16:     $([ "$COMPAT_BF16" -eq 1 ] && echo enabled || echo disabled)"
     echo "  PLE:      $([ "$PLE_RESTAMP" -eq 1 ] && echo enabled || echo disabled)"
-    echo "  Qwen4:    $([ "$QWEN4" -eq 1 ] && echo enabled || echo disabled)"
+    if [[ "$QWEN4" -eq 1 ]]; then
+        case "$GGUF_ARCH" in
+            qwen4exp|q4_35b)
+                echo "  Qwen4:    enabled"
+                ;;
+            *)
+                echo "  Qwen4:    requested but will be SKIPPED (arch '${GGUF_ARCH:-unknown}' is not qwen4exp/q4_35b)"
+                ;;
+        esac
+    else
+        echo "  Qwen4:    disabled"
+    fi
     if [[ "$MAKE_PROFILE" -eq 1 ]]; then
         echo "  Profile:  enabled (trace: ${TRACE_FILE:-?})"
     else
@@ -829,6 +1131,7 @@ wizard_qwen4_only() {
     echo "${C_BOLD}═══ Qwen4 split ═══${C_NC}"
     echo ""
     echo "Runs qwen4_split_gguf.py to produce trunk40.gguf."
+    echo "Only works for qwen4exp/q4_35b architectures."
     echo ""
 
     wiz_read input_gguf "Input Qwen4 GGUF path" || return
@@ -837,6 +1140,23 @@ wizard_qwen4_only() {
         pause_enter
         return
     fi
+
+    local raw
+    raw=$(read_gguf_metadata "$input_gguf")
+    parse_gguf_metadata "$raw"
+    case "$GGUF_ARCH" in
+        qwen4exp|q4_35b)
+            log "Detected architecture: $GGUF_ARCH (supported)"
+            ;;
+        *)
+            warn "Detected architecture: '${GGUF_ARCH:-unknown}' — not qwen4exp/q4_35b."
+            warn "qwen4_split_gguf.py will refuse to process this file."
+            if ! prompt_yn "Continue anyway?" n; then
+                pause_enter
+                return
+            fi
+            ;;
+    esac
 
     wiz_read trunk_out "Output trunk GGUF path" "$WORKDIR/trunk40.gguf" || return
 
@@ -972,7 +1292,7 @@ USAGE:
   ./gguf2strata.sh                 (interactive wizard)
   ./gguf2strata.sh [options]       (CLI mode)
 
-REQUIRED (CLI mode):
+REQUIRED (CLI packaging mode):
   --model-path <path>     HF directory or .gguf file
   --out <dir>             Output directory
 
@@ -987,12 +1307,24 @@ OPTIONS:
   --mtp                   Run qwen4_mtp_rt.py after packaging
   --mtp-path <path>       MTP block (GGUF or safetensors)
   --skip-deps             Skip automatic system-dependency install
+
+DOWNLOAD (CLI mode):
+  --hf-download <repo>    Download a model from Hugging Face
+  --hf-revision <rev>     Revision for --hf-download (default: main)
+  --hf-dest <dir>         Destination for --hf-download (default: ./downloads)
+
+CONCAT (CLI mode):
+  --concat <first-part>   Concatenate multi-part GGUF starting at <first-part>
+  --concat-out <file>     Output file for --concat
+
+GENERAL:
   --help, -h              Show this help
 
 EXAMPLES:
   ./gguf2strata.sh --model-path ./Qwen4-35B-A3B --out ./packs/qwen4 --qwen4
   ./gguf2strata.sh --model-path ./engram-Q8_0.gguf --out ./packs/engram --ple-restamp
-  ./gguf2strata.sh --model-path ./model.gguf --out ./packs/model --no-compat-bf16
+  ./gguf2strata.sh --hf-download cloudyu/Mixtral_13Bx2_MOE_22B --hf-dest ./downloads
+  ./gguf2strata.sh --concat ./downloads/model-00001-of-00003.gguf --concat-out ./downloads/model.gguf
 USAGE
 }
 
@@ -1011,6 +1343,11 @@ parse_cli_args() {
             --mtp)            MTP=1; shift ;;
             --mtp-path)       MTP_PATH="$2"; shift 2 ;;
             --skip-deps)      SKIP_DEPS=1; shift ;;
+            --hf-download)    HF_DOWNLOAD=1; HF_REPO="$2"; shift 2 ;;
+            --hf-revision)    HF_REVISION="$2"; shift 2 ;;
+            --hf-dest)        HF_DEST="$2"; shift 2 ;;
+            --concat)         CONCAT=1; CONCAT_FIRST="$2"; shift 2 ;;
+            --concat-out)     CONCAT_OUT="$2"; shift 2 ;;
             --help|-h)        usage; exit 0 ;;
             *)
                 err "Unknown option: $1"
@@ -1020,8 +1357,16 @@ parse_cli_args() {
         esac
     done
 
+    if [[ "$HF_DOWNLOAD" -eq 1 ]]; then
+        [[ -n "$HF_REPO" ]] || { err "--hf-download requires a repository."; exit 1; }
+        return 0
+    fi
+    if [[ "$CONCAT" -eq 1 ]]; then
+        [[ -n "$CONCAT_FIRST" ]] || { err "--concat requires a first-part path."; exit 1; }
+        return 0
+    fi
     if [[ -z "$MODEL_PATH" || -z "$OUT_DIR" ]]; then
-        err "--model-path and --out are required in CLI mode."
+        err "--model-path and --out are required in CLI packaging mode."
         usage
         exit 1
     fi
@@ -1038,10 +1383,22 @@ main() {
             exit 1
         fi
         wizard_main
-    else
-        parse_cli_args "$@"
-        run_full_pipeline
+        return
     fi
+
+    parse_cli_args "$@"
+
+    if [[ "$HF_DOWNLOAD" -eq 1 ]]; then
+        download_from_hf "$HF_REPO" "$HF_REVISION" "$HF_DEST"
+        return
+    fi
+
+    if [[ "$CONCAT" -eq 1 ]]; then
+        concat_multipart "$CONCAT_FIRST" "$CONCAT_OUT"
+        return
+    fi
+
+    run_full_pipeline
 }
 
 main "$@"
