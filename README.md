@@ -1,4 +1,4 @@
-# gguf2strata
+# GGUF to Strata
 
 **All-in-one script that turns Hugging Face/GGUF models into [Strata](https://github.com/Niko1221/Strata)-compatible packs, patches PLE metadata, defaults to BF16, and auto-installs dependencies on Arch/CachyOS, Debian/Ubuntu, and Fedora.**
 
