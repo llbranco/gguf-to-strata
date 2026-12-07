@@ -45,7 +45,7 @@ Any flag bypasses the wizard, preserving automation and scripting. Use `--help` 
 
 ## Interactive wizard overview
 
-The wizard follows a task-oriented layout (**Approach C**): it asks *what you want to do*, not *which tool to call*.
+The wizard follows a task-oriented layout: it asks *what you want to do*, not *which tool to call*.
 
 ```text
 ╔══════════════════════════════════════════════════════════╗
