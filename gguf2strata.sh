@@ -43,15 +43,36 @@ SUGGEST_MTP=0
 # ─────────────────────────────────────────────────────────────
 if [[ -t 1 ]]; then
     C_GREEN=$'\033[0;32m'; C_YELLOW=$'\033[0;33m'; C_RED=$'\033[0;31m'
-    C_BLUE=$'\033[0;34m';  C_CYAN=$'\033[0;36m';  C_BOLD=$'\033[1m'; C_NC=$'\033[0m'
+    C_BLUE=$'\033[0;34m';  C_BOLD=$'\033[1m'; C_NC=$'\033[0m'
 else
-    C_GREEN=""; C_YELLOW=""; C_RED=""; C_BLUE=""; C_CYAN=""; C_BOLD=""; C_NC=""
+    C_GREEN=""; C_YELLOW=""; C_RED=""; C_BLUE=""; C_BOLD=""; C_NC=""
 fi
 
 log()  { echo "${C_GREEN}[gguf2strata]${C_NC} $*"; }
 info() { echo "${C_BLUE}[gguf2strata]${C_NC} $*"; }
 warn() { echo "${C_YELLOW}[gguf2strata] WARN:${C_NC} $*" >&2; }
 err()  { echo "${C_RED}[gguf2strata] ERROR:${C_NC} $*" >&2; }
+
+# ─────────────────────────────────────────────────────────────
+# Naming helper
+# ─────────────────────────────────────────────────────────────
+gguf2strata_filename() {
+    local src="$1"
+    local base
+    base="$(basename "$src")"
+    base="${base%.gguf}"
+    base="${base// /_}"
+    echo "${base}-gguf2strata.gguf"
+}
+
+gguf2strata_dirname() {
+    local src="$1"
+    local base
+    base="$(basename "$src")"
+    base="${base%.gguf}"
+    base="${base// /_}"
+    echo "./packs/${base}-gguf2strata"
+}
 
 # ─────────────────────────────────────────────────────────────
 # Distro detection
@@ -176,7 +197,7 @@ ensure_env() {
 }
 
 # ─────────────────────────────────────────────────────────────
-# GGUF metadata reader (pure struct, no gguf-py dependency)
+# GGUF metadata reader (pure struct)
 # ─────────────────────────────────────────────────────────────
 read_gguf_metadata() {
     local gguf="$1"
@@ -521,7 +542,8 @@ run_full_pipeline() {
     run_iq_pack "$pack_input" "$pack_dir"
 
     if [[ "$PLE_RESTAMP" -eq 1 ]]; then
-        restamp_ple "$gguf_input" "$OUT_DIR/ple-stamped.gguf"
+        local ple_out="$OUT_DIR/$(gguf2strata_filename "$MODEL_PATH")"
+        restamp_ple "$gguf_input" "$ple_out"
     fi
 
     if [[ "$MAKE_PROFILE" -eq 1 ]]; then
@@ -545,6 +567,9 @@ run_full_pipeline() {
     fi
 
     log "Pipeline complete. Pack: $pack_dir"
+    if [[ "$PLE_RESTAMP" -eq 1 ]]; then
+        log "Final GGUF: $OUT_DIR/$(gguf2strata_filename "$MODEL_PATH")"
+    fi
 }
 
 # ─────────────────────────────────────────────────────────────
@@ -554,14 +579,10 @@ wiz_read() {
     local _varname="$1" _prompt="$2" _default="${3:-}"
     local _value=""
     if [[ -n "$_default" ]]; then
-        if ! read -r -p "$_prompt [$_default]: " _value; then
-            return 1
-        fi
+        if ! read -r -p "$_prompt [$_default]: " _value; then return 1; fi
         _value="${_value:-$_default}"
     else
-        if ! read -r -p "$_prompt: " _value; then
-            return 1
-        fi
+        if ! read -r -p "$_prompt: " _value; then return 1; fi
     fi
     printf -v "$_varname" '%s' "$_value"
     return 0
@@ -573,9 +594,7 @@ prompt_yn() {
     local hint
     if [[ "$default" == "y" ]]; then hint="[Y/n]"; else hint="[y/N]"; fi
     local answer=""
-    if ! read -r -p "$prompt $hint: " answer; then
-        return 1
-    fi
+    if ! read -r -p "$prompt $hint: " answer; then return 1; fi
     answer="${answer:-$default}"
     case "${answer,,}" in
         y|yes) return 0 ;;
@@ -607,10 +626,7 @@ wizard_main() {
         echo "  ${C_GREEN}[0]${C_NC} Exit"
         echo "${C_BOLD}══════════════════════════════════════════════════════════${C_NC}"
         local choice=""
-        if ! read -r -p "Choice > " choice; then
-            echo ""
-            return 0
-        fi
+        if ! read -r -p "Choice > " choice; then echo ""; return 0; fi
         case "$choice" in
             1) wizard_full_pipeline ;;
             2) wizard_ple_only ;;
@@ -682,8 +698,8 @@ wizard_full_pipeline() {
         warn "Could not parse metadata; suggestions disabled."
     fi
 
-    local default_out="./packs/$(basename "$source_path" | tr ' ' '_')"
-    [[ "$source_path" == *.gguf ]] && default_out="${default_out%.gguf}"
+    local default_out
+    default_out="$(gguf2strata_dirname "$source_path")"
     wiz_read OUT_DIR "Output directory" "$default_out" || return
 
     echo ""
@@ -752,6 +768,9 @@ wizard_full_pipeline() {
     else
         echo "  MTP:      disabled"
     fi
+    if [[ "$PLE_RESTAMP" -eq 1 ]]; then
+        echo "  Final:    $OUT_DIR/$(gguf2strata_filename "$MODEL_PATH")"
+    fi
     echo ""
 
     if ! prompt_yn "Proceed?" y; then
@@ -761,7 +780,6 @@ wizard_full_pipeline() {
     fi
 
     run_full_pipeline
-
     echo ""
     pause_enter
 }
@@ -770,7 +788,7 @@ wizard_full_pipeline() {
 # Wizard: PLE only
 # ─────────────────────────────────────────────────────────────
 wizard_ple_only() {
-    local input_gguf="" output_gguf=""
+    local input_gguf="" output_gguf="" default_out=""
 
     clear || true
     echo ""
@@ -787,7 +805,8 @@ wizard_ple_only() {
         return
     fi
 
-    wiz_read output_gguf "Output GGUF path" "${input_gguf%.gguf}-ple.gguf" || return
+    default_out="$(dirname "$input_gguf")/$(gguf2strata_filename "$input_gguf")"
+    wiz_read output_gguf "Output GGUF path" "$default_out" || return
 
     if ! prompt_yn "Re-stamp '$input_gguf' -> '$output_gguf'?" y; then
         log "Cancelled."
@@ -872,10 +891,11 @@ adv_iq_pack() {
 }
 
 adv_ple() {
-    local gguf="" out=""
+    local gguf="" out="" default_out=""
     wiz_read gguf "Input GGUF path" || return
     [[ -f "$gguf" ]] || { err "File not found: $gguf"; pause_enter; return; }
-    wiz_read out "Output GGUF path" "${gguf%.gguf}-ple.gguf" || return
+    default_out="$(dirname "$gguf")/$(gguf2strata_filename "$gguf")"
+    wiz_read out "Output GGUF path" "$default_out" || return
     restamp_ple "$gguf" "$out"
     pause_enter
 }
