@@ -2,12 +2,8 @@
 #
 # gguf2strata.sh — Package models for Strata.
 #
-# Converts Hugging Face models to GGUF when needed, runs Strata's iq_pack.py
-# with --compat-bf16 by default, optionally re-stamps PLE headers, and can
-# run Qwen4 split / profile / MTP steps.
-#
 # Run with no arguments for an interactive wizard.
-# Run with --help for CLI usage.
+# Run with flags for CLI/automation mode.
 #
 set -euo pipefail
 
@@ -22,7 +18,6 @@ LLAMA_DIR=""
 VENV_DIR=""
 PYTHON_BIN=""
 
-# Settings (shared by CLI and wizard)
 COMPAT_BF16=1
 PLE_RESTAMP=0
 QWEN4=0
@@ -34,7 +29,6 @@ MODEL_PATH=""
 OUT_DIR=""
 SKIP_DEPS=0
 
-# GGUF detection results
 GGUF_VERSION=""
 GGUF_ARCH=""
 GGUF_NAME=""
@@ -45,7 +39,7 @@ SUGGEST_PLE=0
 SUGGEST_MTP=0
 
 # ─────────────────────────────────────────────────────────────
-# Logging
+# Colors and logging
 # ─────────────────────────────────────────────────────────────
 if [[ -t 1 ]]; then
     C_GREEN=$'\033[0;32m'; C_YELLOW=$'\033[0;33m'; C_RED=$'\033[0;31m'
@@ -83,18 +77,17 @@ detect_distro() {
 install_system_deps() {
     if [[ "$SKIP_DEPS" -eq 1 ]]; then
         log "Skipping system dependencies (SKIP_DEPS=1)."
-        return
+        return 0
     fi
 
-    local missing=()
-    local tools=(python3 pip3 git cmake ninja)
-    for t in "${tools[@]}"; do
-        command -v "$t" >/dev/null 2>&1 || missing+=("$t")
+    local need=0
+    for t in python3 pip3 git cmake ninja; do
+        command -v "$t" >/dev/null 2>&1 || need=1
     done
-    if [[ ${#missing[@]} -eq 0 ]] \
+    if [[ "$need" -eq 0 ]] \
        && python3 -c "import numpy, jinja2, regex, yaml, tqdm" 2>/dev/null; then
         log "Core tools and Python libraries already present."
-        return
+        return 0
     fi
 
     local distro
@@ -125,7 +118,7 @@ install_system_deps() {
                 python3-pyyaml python3-tqdm python3-requests python3-pillow python3-psutil
             ;;
         *)
-            warn "Unknown distro. Install these manually:"
+            warn "Unknown distro. Install manually:"
             warn "  Tools:  python3, pip, git, cmake, ninja, C++ compiler"
             warn "  Python: numpy, jinja2, regex, pyyaml, tqdm, requests, pillow, psutil"
             ;;
@@ -174,6 +167,12 @@ setup_venv() {
         numpy jinja2 regex pyyaml tqdm requests pillow psutil \
         safetensors transformers sentencepiece protobuf
     log "Python environment ready."
+}
+
+ensure_env() {
+    install_system_deps
+    prepare_repos
+    setup_venv
 }
 
 # ─────────────────────────────────────────────────────────────
@@ -293,20 +292,15 @@ PYEOF
 
 parse_gguf_metadata() {
     local raw="$1"
-    GGUF_VERSION=""
-    GGUF_ARCH=""
-    GGUF_NAME=""
-    GGUF_TENSOR_COUNT=0
-    METADATA_OK=0
-    SUGGEST_QWEN4=0
-    SUGGEST_PLE=0
-    SUGGEST_MTP=0
+    GGUF_VERSION=""; GGUF_ARCH=""; GGUF_NAME=""
+    GGUF_TENSOR_COUNT=0; METADATA_OK=0
+    SUGGEST_QWEN4=0; SUGGEST_PLE=0; SUGGEST_MTP=0
 
     while IFS='=' read -r k v; do
         case "$k" in
             METADATA_ERROR)         METADATA_OK=0 ;;
             METADATA_GGUF_VERSION)  GGUF_VERSION="$v"; METADATA_OK=1 ;;
-            METADATA_ARCH)          GGUF_ARCH="$v" ;;
+            METADATA_ARCH)          GGUF_ARCH="$v"; METADATA_OK=1 ;;
             METADATA_NAME)          GGUF_NAME="$v" ;;
             METADATA_TENSOR_COUNT)  GGUF_TENSOR_COUNT="$v" ;;
             METADATA_SUGGEST_QWEN4) SUGGEST_QWEN4="$v" ;;
@@ -317,7 +311,7 @@ parse_gguf_metadata() {
 }
 
 # ─────────────────────────────────────────────────────────────
-# PLE header re-stamp (idempotent, pure struct)
+# PLE header re-stamp
 # ─────────────────────────────────────────────────────────────
 restamp_ple() {
     local input_gguf="$1"
@@ -386,7 +380,7 @@ arch = gs("general.architecture") + struct.pack("<I", 8) + gs("strata-ple")
 start = 24 + len(arch) + len(keep) + ti_len + 30
 pad = ((ds - start) % 32 + 32) % 32
 if start + pad > ds:
-    print(f"ERROR: header does not fit in alignment window "
+    print(f"ERROR: header does not fit alignment window "
           f"(start+pad={start+pad}, ds={ds})", file=sys.stderr)
     sys.exit(1)
 
@@ -501,11 +495,7 @@ run_full_pipeline() {
     fi
 
     log "Starting full packaging pipeline."
-
-    install_system_deps
-    prepare_repos
-    setup_venv
-
+    ensure_env
     mkdir -p "$OUT_DIR"
 
     local gguf_input=""
@@ -560,33 +550,53 @@ run_full_pipeline() {
 # ─────────────────────────────────────────────────────────────
 # Prompt helpers
 # ─────────────────────────────────────────────────────────────
+wiz_read() {
+    local _varname="$1" _prompt="$2" _default="${3:-}"
+    local _value=""
+    if [[ -n "$_default" ]]; then
+        if ! read -r -p "$_prompt [$_default]: " _value; then
+            return 1
+        fi
+        _value="${_value:-$_default}"
+    else
+        if ! read -r -p "$_prompt: " _value; then
+            return 1
+        fi
+    fi
+    printf -v "$_varname" '%s' "$_value"
+    return 0
+}
+
 prompt_yn() {
     local prompt="$1"
     local default="${2:-y}"
+    local hint
+    if [[ "$default" == "y" ]]; then hint="[Y/n]"; else hint="[y/N]"; fi
     local answer=""
-    if [[ "$default" == "y" ]]; then
-        if ! read -r -p "$prompt [Y/n]: " answer; then return 1; fi
-        answer="${answer:-y}"
-    else
-        if ! read -r -p "$prompt [y/N]: " answer; then return 1; fi
-        answer="${answer:-n}"
+    if ! read -r -p "$prompt $hint: " answer; then
+        return 1
     fi
+    answer="${answer:-$default}"
     case "${answer,,}" in
         y|yes) return 0 ;;
         *)     return 1 ;;
     esac
 }
 
+pause_enter() {
+    read -r -p "Press Enter to continue..." _ || true
+}
+
 # ─────────────────────────────────────────────────────────────
-# Wizard: main menu (Approach C)
+# Wizard: main menu
 # ─────────────────────────────────────────────────────────────
 wizard_main() {
     while true; do
         clear || true
         echo ""
-        echo "${C_BOLD}─────────────────────────────────────────────────${C_NC}"
-        echo "${C_BOLD} gguf2strata — Interactive Mode${C_NC}"
-        echo "${C_BOLD}─────────────────────────────────────────────────${C_NC}"
+        echo "${C_BOLD}══════════════════════════════════════════════════════════${C_NC}"
+        echo "${C_BOLD}                   gguf2strata — Interactive${C_NC}"
+        echo "${C_BOLD}══════════════════════════════════════════════════════════${C_NC}"
         echo " What would you like to do today?"
         echo ""
         echo "  ${C_GREEN}[1]${C_NC} Package a model (full pipeline)"
@@ -595,9 +605,12 @@ wizard_main() {
         echo "  ${C_GREEN}[4]${C_NC} Generate a profile from a trace"
         echo "  ${C_GREEN}[5]${C_NC} Advanced / individual steps"
         echo "  ${C_GREEN}[0]${C_NC} Exit"
-        echo "${C_BOLD}─────────────────────────────────────────────────${C_NC}"
+        echo "${C_BOLD}══════════════════════════════════════════════════════════${C_NC}"
         local choice=""
-        if ! read -r -p "Choice > " choice; then echo ""; return 0; fi
+        if ! read -r -p "Choice > " choice; then
+            echo ""
+            return 0
+        fi
         case "$choice" in
             1) wizard_full_pipeline ;;
             2) wizard_ple_only ;;
@@ -614,38 +627,401 @@ wizard_main() {
 # Wizard: full pipeline
 # ─────────────────────────────────────────────────────────────
 wizard_full_pipeline() {
-    MODEL_PATH=""; OUT_DIR=""
+    local source_type="" source_path="" c
+    local total=4
+
     COMPAT_BF16=1; PLE_RESTAMP=0; QWEN4=0
     MAKE_PROFILE=0; TRACE_FILE=""
     MTP=0; MTP_PATH=""
     METADATA_OK=0; SUGGEST_QWEN4=0; SUGGEST_PLE=0; SUGGEST_MTP=0
+    GGUF_ARCH=""; GGUF_NAME=""; GGUF_TENSOR_COUNT=0
 
-    local total=4
-    local source_type=""
-
-    # Step 1 — Source
     clear || true
     echo ""
     echo "${C_BOLD}═══ Full packaging pipeline ═══${C_NC}"
     echo ""
     echo "${C_BOLD}Step 1/$total — Source${C_NC}"
-    echo ""
     echo "  What are you packaging?"
     echo "    [1] Hugging Face model directory (will be converted to GGUF)"
     echo "    [2] Existing GGUF file"
     echo "    [B] Back to main menu"
-    echo ""
-    local choice=""
-    if ! read -r -p "Choice > " choice; then return; fi
-    case "$choice" in
+    if ! read -r -p "Choice > " c; then return; fi
+    case "$c" in
         1) source_type="hf" ;;
         2) source_type="gguf" ;;
         b|B) return ;;
-        *) echo "Invalid choice."; sleep 1; wizard_full_pipeline; return ;;
+        *) err "Invalid choice"; sleep 1; return ;;
     esac
 
-    # Step 2 — Paths
-    clear || true
-    echo "${C_BOLD}Step 2/$total — Paths${C_NC}"
     echo ""
-    if [[
+    echo "${C_BOLD}Step 2/$total — Paths${C_NC}"
+    if [[ "$source_type" == "hf" ]]; then
+        wiz_read source_path "Hugging Face model directory" || return
+    else
+        wiz_read source_path "GGUF file path" || return
+    fi
+    MODEL_PATH="$source_path"
+
+    if [[ ! -e "$source_path" ]]; then
+        err "Path not found: $source_path"
+        sleep 2
+        return
+    fi
+
+    info "Reading metadata..."
+    local raw=""
+    if [[ "$source_type" == "gguf" ]]; then
+        raw=$(read_gguf_metadata "$source_path")
+    else
+        raw=$(read_hf_metadata "$source_path")
+    fi
+    parse_gguf_metadata "$raw"
+    if [[ "$METADATA_OK" -eq 1 ]]; then
+        log "Detected: arch='${GGUF_ARCH:-?}' name='${GGUF_NAME:-?}' tensors=$GGUF_TENSOR_COUNT"
+    else
+        warn "Could not parse metadata; suggestions disabled."
+    fi
+
+    local default_out="./packs/$(basename "$source_path" | tr ' ' '_')"
+    [[ "$source_path" == *.gguf ]] && default_out="${default_out%.gguf}"
+    wiz_read OUT_DIR "Output directory" "$default_out" || return
+
+    echo ""
+    echo "${C_BOLD}Step 3/$total — Extra steps (all optional)${C_NC}"
+
+    if prompt_yn "  Enable BF16 compatibility (recommended)?" y; then
+        COMPAT_BF16=1
+    else
+        COMPAT_BF16=0
+    fi
+
+    local ple_default="n"
+    [[ "$SUGGEST_PLE" -eq 1 ]] && ple_default="y"
+    local ple_note=""
+    [[ "$SUGGEST_PLE" -eq 1 ]] && ple_note=" (suggested: PLE tensors found)"
+    if prompt_yn "  Re-stamp PLE header?${ple_note}" "$ple_default"; then
+        PLE_RESTAMP=1
+    else
+        PLE_RESTAMP=0
+    fi
+
+    local qwen4_default="n"
+    [[ "$SUGGEST_QWEN4" -eq 1 ]] && qwen4_default="y"
+    local qwen4_note=""
+    [[ "$SUGGEST_QWEN4" -eq 1 ]] && qwen4_note=" (suggested: Qwen4 architecture detected)"
+    if prompt_yn "  Run Qwen4 split before packing?${qwen4_note}" "$qwen4_default"; then
+        QWEN4=1
+    else
+        QWEN4=0
+    fi
+
+    if prompt_yn "  Generate expert profile after packaging?" n; then
+        MAKE_PROFILE=1
+        wiz_read TRACE_FILE "  Trace file path" || true
+    else
+        MAKE_PROFILE=0
+        TRACE_FILE=""
+    fi
+
+    local mtp_default="n"
+    [[ "$SUGGEST_MTP" -eq 1 ]] && mtp_default="y"
+    local mtp_note=""
+    [[ "$SUGGEST_MTP" -eq 1 ]] && mtp_note=" (suggested: MTP block found)"
+    if prompt_yn "  Package MTP block?${mtp_note}" "$mtp_default"; then
+        MTP=1
+        wiz_read MTP_PATH "  MTP path (GGUF or safetensors)" || true
+    else
+        MTP=0
+        MTP_PATH=""
+    fi
+
+    echo ""
+    echo "${C_BOLD}Step 4/$total — Review${C_NC}"
+    echo "  Input:    $MODEL_PATH ($source_type)"
+    echo "  Output:   $OUT_DIR"
+    echo "  BF16:     $([ "$COMPAT_BF16" -eq 1 ] && echo enabled || echo disabled)"
+    echo "  PLE:      $([ "$PLE_RESTAMP" -eq 1 ] && echo enabled || echo disabled)"
+    echo "  Qwen4:    $([ "$QWEN4" -eq 1 ] && echo enabled || echo disabled)"
+    if [[ "$MAKE_PROFILE" -eq 1 ]]; then
+        echo "  Profile:  enabled (trace: ${TRACE_FILE:-?})"
+    else
+        echo "  Profile:  disabled"
+    fi
+    if [[ "$MTP" -eq 1 ]]; then
+        echo "  MTP:      enabled (path: ${MTP_PATH:-?})"
+    else
+        echo "  MTP:      disabled"
+    fi
+    echo ""
+
+    if ! prompt_yn "Proceed?" y; then
+        log "Cancelled."
+        pause_enter
+        return
+    fi
+
+    run_full_pipeline
+
+    echo ""
+    pause_enter
+}
+
+# ─────────────────────────────────────────────────────────────
+# Wizard: PLE only
+# ─────────────────────────────────────────────────────────────
+wizard_ple_only() {
+    local input_gguf="" output_gguf=""
+
+    clear || true
+    echo ""
+    echo "${C_BOLD}═══ PLE re-stamp ═══${C_NC}"
+    echo ""
+    echo "This applies 'general.architecture = strata-ple' to a GGUF header."
+    echo "Use it for PLE/engram table GGUFs, not the main model GGUF."
+    echo ""
+
+    wiz_read input_gguf "Input GGUF path" || return
+    if [[ ! -f "$input_gguf" ]]; then
+        err "File not found: $input_gguf"
+        pause_enter
+        return
+    fi
+
+    wiz_read output_gguf "Output GGUF path" "${input_gguf%.gguf}-ple.gguf" || return
+
+    if ! prompt_yn "Re-stamp '$input_gguf' -> '$output_gguf'?" y; then
+        log "Cancelled."
+        pause_enter
+        return
+    fi
+
+    restamp_ple "$input_gguf" "$output_gguf"
+    pause_enter
+}
+
+# ─────────────────────────────────────────────────────────────
+# Wizard: Qwen4 only
+# ─────────────────────────────────────────────────────────────
+wizard_qwen4_only() {
+    local input_gguf="" trunk_out=""
+
+    clear || true
+    echo ""
+    echo "${C_BOLD}═══ Qwen4 split ═══${C_NC}"
+    echo ""
+    echo "Runs qwen4_split_gguf.py to produce trunk40.gguf."
+    echo ""
+
+    wiz_read input_gguf "Input Qwen4 GGUF path" || return
+    if [[ ! -f "$input_gguf" ]]; then
+        err "File not found: $input_gguf"
+        pause_enter
+        return
+    fi
+
+    wiz_read trunk_out "Output trunk GGUF path" "$WORKDIR/trunk40.gguf" || return
+
+    ensure_env
+
+    if ! prompt_yn "Split '$input_gguf' -> '$trunk_out'?" y; then
+        log "Cancelled."
+        pause_enter
+        return
+    fi
+
+    run_qwen4_split "$input_gguf" "$trunk_out"
+    pause_enter
+}
+
+# ─────────────────────────────────────────────────────────────
+# Wizard: profile only
+# ─────────────────────────────────────────────────────────────
+wizard_profile_only() {
+    local trace="" out_profile=""
+
+    clear || true
+    echo ""
+    echo "${C_BOLD}═══ Generate profile ═══${C_NC}"
+    echo ""
+
+    wiz_read trace "Trace file path" || return
+    if [[ ! -f "$trace" ]]; then
+        err "File not found: $trace"
+        pause_enter
+        return
+    fi
+
+    wiz_read out_profile "Output profile path" "./expert-profile.bin" || return
+
+    ensure_env
+    run_make_profile "$trace" "$out_profile"
+    pause_enter
+}
+
+# ─────────────────────────────────────────────────────────────
+# Wizard: advanced
+# ─────────────────────────────────────────────────────────────
+adv_iq_pack() {
+    local gguf="" out=""
+    wiz_read gguf "Input GGUF path" || return
+    [[ -f "$gguf" ]] || { err "File not found: $gguf"; pause_enter; return; }
+    wiz_read out "Output pack directory" "./pack" || return
+    ensure_env
+    run_iq_pack "$gguf" "$out"
+    pause_enter
+}
+
+adv_ple() {
+    local gguf="" out=""
+    wiz_read gguf "Input GGUF path" || return
+    [[ -f "$gguf" ]] || { err "File not found: $gguf"; pause_enter; return; }
+    wiz_read out "Output GGUF path" "${gguf%.gguf}-ple.gguf" || return
+    restamp_ple "$gguf" "$out"
+    pause_enter
+}
+
+adv_qwen4() {
+    local gguf="" out=""
+    wiz_read gguf "Input Qwen4 GGUF path" || return
+    [[ -f "$gguf" ]] || { err "File not found: $gguf"; pause_enter; return; }
+    wiz_read out "Output trunk GGUF" "$WORKDIR/trunk40.gguf" || return
+    ensure_env
+    run_qwen4_split "$gguf" "$out"
+    pause_enter
+}
+
+adv_profile() {
+    local trace="" out=""
+    wiz_read trace "Trace file path" || return
+    [[ -f "$trace" ]] || { err "File not found: $trace"; pause_enter; return; }
+    wiz_read out "Output profile" "./expert-profile.bin" || return
+    ensure_env
+    run_make_profile "$trace" "$out"
+    pause_enter
+}
+
+adv_mtp() {
+    local mtp="" out=""
+    wiz_read mtp "MTP path (GGUF or safetensors)" || return
+    [[ -e "$mtp" ]] || { err "Not found: $mtp"; pause_enter; return; }
+    wiz_read out "Output MTP pack directory" "./rt" || return
+    ensure_env
+    run_mtp_rt "$mtp" "$out"
+    pause_enter
+}
+
+wizard_advanced() {
+    local c
+    while true; do
+        clear || true
+        echo ""
+        echo "${C_BOLD}═══ Advanced / individual steps ═══${C_NC}"
+        echo ""
+        echo "  ${C_GREEN}[1]${C_NC} Run iq_pack.py only"
+        echo "  ${C_GREEN}[2]${C_NC} Run PLE re-stamp only"
+        echo "  ${C_GREEN}[3]${C_NC} Run qwen4_split_gguf.py only"
+        echo "  ${C_GREEN}[4]${C_NC} Run make_profile.py only"
+        echo "  ${C_GREEN}[5]${C_NC} Run qwen4_mtp_rt.py only"
+        echo "  ${C_GREEN}[6]${C_NC} Re-install system dependencies"
+        echo "  ${C_GREEN}[7]${C_NC} Re-clone Strata and llama.cpp"
+        echo "  ${C_GREEN}[B]${C_NC} Back"
+        echo ""
+        if ! read -r -p "Choice > " c; then return; fi
+        case "$c" in
+            1) adv_iq_pack ;;
+            2) adv_ple ;;
+            3) adv_qwen4 ;;
+            4) adv_profile ;;
+            5) adv_mtp ;;
+            6) install_system_deps; pause_enter ;;
+            7) rm -rf "$STRATA_DIR" "$LLAMA_DIR"; prepare_repos; pause_enter ;;
+            b|B) return ;;
+            *) echo "Invalid choice."; sleep 1 ;;
+        esac
+    done
+}
+
+# ─────────────────────────────────────────────────────────────
+# CLI usage
+# ─────────────────────────────────────────────────────────────
+usage() {
+    cat <<'USAGE'
+gguf2strata.sh — Package models for Strata.
+
+USAGE:
+  ./gguf2strata.sh                 (interactive wizard)
+  ./gguf2strata.sh [options]       (CLI mode)
+
+REQUIRED (CLI mode):
+  --model-path <path>     HF directory or .gguf file
+  --out <dir>             Output directory
+
+OPTIONS:
+  --workdir <dir>         Work directory (default: ./strata-work)
+  --compat-bf16           Pass --compat-bf16 to iq_pack.py (default)
+  --no-compat-bf16        Disable --compat-bf16
+  --ple-restamp           Re-stamp a PLE GGUF header
+  --qwen4                 Run qwen4_split_gguf.py before iq_pack.py
+  --profile               Run make_profile.py after packaging
+  --trace <file>          Trace file for --profile
+  --mtp                   Run qwen4_mtp_rt.py after packaging
+  --mtp-path <path>       MTP block (GGUF or safetensors)
+  --skip-deps             Skip automatic system-dependency install
+  --help, -h              Show this help
+
+EXAMPLES:
+  ./gguf2strata.sh --model-path ./Qwen4-35B-A3B --out ./packs/qwen4 --qwen4
+  ./gguf2strata.sh --model-path ./engram-Q8_0.gguf --out ./packs/engram --ple-restamp
+  ./gguf2strata.sh --model-path ./model.gguf --out ./packs/model --no-compat-bf16
+USAGE
+}
+
+parse_cli_args() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --model-path)     MODEL_PATH="$2"; shift 2 ;;
+            --out)            OUT_DIR="$2"; shift 2 ;;
+            --workdir)        WORKDIR="$2"; shift 2 ;;
+            --compat-bf16)    COMPAT_BF16=1; shift ;;
+            --no-compat-bf16) COMPAT_BF16=0; shift ;;
+            --ple-restamp)    PLE_RESTAMP=1; shift ;;
+            --qwen4)          QWEN4=1; shift ;;
+            --profile)        MAKE_PROFILE=1; shift ;;
+            --trace)          TRACE_FILE="$2"; shift 2 ;;
+            --mtp)            MTP=1; shift ;;
+            --mtp-path)       MTP_PATH="$2"; shift 2 ;;
+            --skip-deps)      SKIP_DEPS=1; shift ;;
+            --help|-h)        usage; exit 0 ;;
+            *)
+                err "Unknown option: $1"
+                usage
+                exit 1
+                ;;
+        esac
+    done
+
+    if [[ -z "$MODEL_PATH" || -z "$OUT_DIR" ]]; then
+        err "--model-path and --out are required in CLI mode."
+        usage
+        exit 1
+    fi
+}
+
+# ─────────────────────────────────────────────────────────────
+# Dispatcher
+# ─────────────────────────────────────────────────────────────
+main() {
+    if [[ $# -eq 0 ]]; then
+        if [[ ! -t 0 ]]; then
+            err "Interactive mode requires a terminal (stdin is not a TTY)."
+            echo "Run with --help for CLI usage, or invoke from a terminal."
+            exit 1
+        fi
+        wizard_main
+    else
+        parse_cli_args "$@"
+        run_full_pipeline
+    fi
+}
+
+main "$@"
