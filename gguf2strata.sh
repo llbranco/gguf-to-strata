@@ -271,7 +271,6 @@ def read_all(path):
         name = str(meta.get("general.name", ""))
 
         # Only true Qwen4 architectures are supported by qwen4_split_gguf.py.
-        # qwen35, qwen3, llama, mixtral, etc. must NOT be flagged here.
         is_qwen4 = arch in ("qwen4exp", "q4_35b")
         has_mtp  = any(t.startswith("blk.40.") or "mtp" in t.lower()
                        or "nextn" in t.lower() for t in tensors)
@@ -449,7 +448,7 @@ convert_hf_to_gguf() {
 }
 
 # ─────────────────────────────────────────────────────────────
-# Hugging Face download
+# Hugging Face download (with companion-file auto-suggest)
 # ─────────────────────────────────────────────────────────────
 download_from_hf() {
     local repo="$1"
@@ -508,25 +507,134 @@ for entry in data:
 
     echo ""
     echo "  [A] Download ALL files"
+    echo "  [S] Download all .safetensors + companion files (HF → GGUF ready)"
     echo "  [B] Back"
     echo ""
 
     local choice=""
-    read -r -p "Select file number(s) (space-separated), 'A' for all, or 'B': " choice || return
+    read -r -p "Select file number(s) (space-separated), 'A'/'S' for all, or 'B': " choice || return
 
     local selected_indices=()
-    if [[ "${choice,,}" == "a" ]]; then
-        for ((j=1; j<=i; j++)); do selected_indices+=("$j"); done
-    elif [[ "${choice,,}" == "b" ]]; then
-        return 1
-    else
-        read -r -a selected_indices <<< "$choice"
-    fi
+    local pick_all=0
+    case "${choice,,}" in
+        a)
+            pick_all=1
+            for ((j=1; j<=i; j++)); do selected_indices+=("$j"); done
+            ;;
+        s)
+            # Select every *.safetensors plus every *.index.json, config.json, tokenizer*
+            for ((j=1; j<=i; j++)); do
+                local p="${paths[$((j-1))]}"
+                if [[ "$p" == *.safetensors ]] \
+                   || [[ "$p" == *.index.json ]] \
+                   || [[ "$(basename "$p")" == "config.json" ]] \
+                   || [[ "$(basename "$p")" == "generation_config.json" ]] \
+                   || [[ "$(basename "$p")" == "special_tokens_map.json" ]] \
+                   || [[ "$(basename "$p")" == "tokenizer_config.json" ]] \
+                   || [[ "$(basename "$p")" == "tokenizer.json" ]] \
+                   || [[ "$(basename "$p")" == "tokenizer.model" ]] \
+                   || [[ "$(basename "$p")" == "vocab.json" ]] \
+                   || [[ "$(basename "$p")" == "merges.txt" ]]; then
+                    selected_indices+=("$j")
+                fi
+            done
+            ;;
+        b)
+            return 1
+            ;;
+        *)
+            read -r -a selected_indices <<< "$choice"
+            ;;
+    esac
 
     if [[ ${#selected_indices[@]} -eq 0 ]]; then
         warn "No files selected."
         return 1
     fi
+
+    # ── Companion-file auto-suggest ─────────────────────────
+    # If the user picked .safetensors but skipped essential files for
+    # HF → GGUF conversion, offer to add them automatically.
+    if [[ "$pick_all" -eq 0 ]]; then
+        local has_safetensors=0
+        for idx in "${selected_indices[@]}"; do
+            if [[ "${paths[$((idx-1))]}" == *.safetensors ]]; then
+                has_safetensors=1
+                break
+            fi
+        done
+
+        if [[ "$has_safetensors" -eq 1 ]]; then
+            local essential=(
+                "config.json"
+                "generation_config.json"
+                "special_tokens_map.json"
+                "tokenizer_config.json"
+                "tokenizer.json"
+                "tokenizer.model"
+                "vocab.json"
+                "merges.txt"
+            )
+            local missing=()
+            local comp
+            for comp in "${essential[@]}"; do
+                # Already selected?
+                local already=0
+                for idx in "${selected_indices[@]}"; do
+                    if [[ "$(basename "${paths[$((idx-1))]}")" == "$comp" ]]; then
+                        already=1
+                        break
+                    fi
+                done
+                [[ "$already" -eq 1 ]] && continue
+                # Available in repo?
+                local avail=0
+                for ((k=1; k<=i; k++)); do
+                    if [[ "$(basename "${paths[$((k-1))]}")" == "$comp" ]]; then
+                        avail=$k
+                        break
+                    fi
+                done
+                [[ "$avail" -gt 0 ]] && missing+=("$avail")
+            done
+            # Also grab any *.index.json
+            for ((k=1; k<=i; k++)); do
+                local p="${paths[$((k-1))]}"
+                [[ "$p" != *.index.json ]] && continue
+                local already=0
+                for idx in "${selected_indices[@]}"; do
+                    if [[ "${paths[$((idx-1))]}" == "$p" ]]; then
+                        already=1
+                        break
+                    fi
+                done
+                [[ "$already" -eq 0 ]] && missing+=("$k")
+            done
+
+            if [[ ${#missing[@]} -gt 0 ]]; then
+                echo ""
+                warn "You selected .safetensors files."
+                warn "To convert them to GGUF later (via [1] Package a model), you also need:"
+                for idx in "${missing[@]}"; do
+                    echo "    + ${paths[$((idx-1))]}"
+                done
+                if prompt_yn "Add these companion files to the download?" y; then
+                    selected_indices+=("${missing[@]}")
+                fi
+            fi
+        fi
+    fi
+
+    # Deduplicate
+    local uniq_indices=()
+    local seen=" "
+    for idx in "${selected_indices[@]}"; do
+        if [[ "$seen" != *" $idx "* ]]; then
+            uniq_indices+=("$idx")
+            seen+="$idx "
+        fi
+    done
+    selected_indices=("${uniq_indices[@]}")
 
     local failed=0
     for idx in "${selected_indices[@]}"; do
@@ -578,10 +686,45 @@ concat_multipart() {
         return 1
     fi
 
-    local dir
-    dir="$(dirname "$first_part")"
     local base
     base="$(basename "$first_part")"
+
+    case "$base" in
+        *.safetensors)
+            err "Refusing to concatenate .safetensors shards."
+            err ""
+            err "Safetensors shards are Hugging Face *source* files, not runtime files."
+            err "Each shard has its own header. Concatenating them with 'cat'"
+            err "would produce a corrupt file that no loader can read."
+            err ""
+            err "To use a sharded safetensors model with Strata:"
+            err "  1. Download the ENTIRE repository:"
+            err "       - all *.safetensors shards"
+            err "       - config.json"
+            err "       - model.safetensors.index.json"
+            err "       - tokenizer.model / tokenizer.json"
+            err "       - tokenizer_config.json, special_tokens_map.json"
+            err "       - generation_config.json (if present)"
+            err "  2. Menu → [1] Package a model."
+            err "  3. Choose [1] Hugging Face model directory."
+            err "  4. Point to the directory containing ALL of the above."
+            err "The script will run convert_hf_to_gguf.py on the directory."
+            return 1
+            ;;
+        *.gguf|*.gguf.*|*.gguf-split-*)
+            ;;
+        *)
+            err "Refusing to concatenate non-GGUF file: $base"
+            err "Only GGUF multi-part files are supported:"
+            err "  - model-00001-of-00005.gguf"
+            err "  - model.Q4_K_M.gguf.part1of2"
+            err "  - model.Q4_K_M.gguf-split-a"
+            return 1
+            ;;
+    esac
+
+    local dir
+    dir="$(dirname "$first_part")"
 
     local glob_pattern=""
     local default_out=""
@@ -596,6 +739,10 @@ concat_multipart() {
         default_out="${dir}/${BASH_REMATCH[1]}.gguf"
     else
         err "Could not detect multi-part pattern from: $base"
+        err "Expected one of:"
+        err "  - *-00001-of-NNNNN.gguf"
+        err "  - *.gguf.part1ofN"
+        err "  - *.gguf-split-a"
         return 1
     fi
 
@@ -611,9 +758,7 @@ concat_multipart() {
         echo "  - $(basename "$p")"
     done
 
-    if [[ -z "$out_file" ]]; then
-        out_file="$default_out"
-    fi
+    [[ -z "$out_file" ]] && out_file="$default_out"
 
     if [[ -f "$out_file" ]]; then
         warn "Output file already exists: $out_file"
@@ -870,6 +1015,9 @@ wizard_hf_download() {
     echo "Enter the repository in the form 'user/model'."
     echo "Example: cloudyu/Mixtral_13Bx2_MOE_22B"
     echo ""
+    echo "Tip: pick [S] at the file selection to grab all .safetensors"
+    echo "plus the companion files needed for HF → GGUF conversion."
+    echo ""
 
     wiz_read repo "Repository" || return
     if [[ -z "$repo" ]]; then
@@ -902,6 +1050,10 @@ wizard_concat_multipart() {
     echo "  - model.Q4_K_M.gguf.part1of2"
     echo "  - model.Q4_K_M.gguf-split-a"
     echo ""
+    echo "NOTE: .safetensors shards are NOT multi-part GGUFs."
+    echo "      Use [1] Package a model → [1] Hugging Face model directory"
+    echo "      for sharded safetensors instead."
+    echo ""
 
     wiz_read first_part "First part path" || return
     if [[ ! -f "$first_part" ]]; then
@@ -909,6 +1061,26 @@ wizard_concat_multipart() {
         pause_enter
         return
     fi
+
+    case "$(basename "$first_part")" in
+        *.safetensors)
+            err "That's a .safetensors file, not a multi-part GGUF."
+            err "Safetensors shards cannot be concatenated with 'cat'."
+            err ""
+            err "Use [1] Package a model → [1] Hugging Face model directory,"
+            err "pointing to a folder that contains ALL files of the repository"
+            err "(including config.json, *.index.json, tokenizer*)."
+            pause_enter
+            return
+            ;;
+        *.gguf|*.gguf.*|*.gguf-split-*) ;;
+        *)
+            err "Not a GGUF file: $(basename "$first_part")"
+            err "Concatenation only works for GGUF multi-part files."
+            pause_enter
+            return
+            ;;
+    esac
 
     if [[ "$first_part" =~ ^(.+)-00001-of-[0-9]{5}\.gguf$ ]]; then
         default_out="$(dirname "$first_part")/${BASH_REMATCH[1]}.gguf"
@@ -1302,6 +1474,7 @@ OPTIONS:
   --no-compat-bf16        Disable --compat-bf16
   --ple-restamp           Re-stamp a PLE GGUF header
   --qwen4                 Run qwen4_split_gguf.py before iq_pack.py
+                          (skipped automatically if arch is not qwen4exp/q4_35b)
   --profile               Run make_profile.py after packaging
   --trace <file>          Trace file for --profile
   --mtp                   Run qwen4_mtp_rt.py after packaging
